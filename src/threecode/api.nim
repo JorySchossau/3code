@@ -338,10 +338,25 @@ proc closeCachedStreamConn*() =
   ## posix.close) and skips the close_notify. Otherwise a normal graceful
   ## close is fine.
   if cachedStreamConn != nil:
+    let closeFd = cachedStreamFd
+    let closeKey = cachedStreamHostKey
+    debugOut &"closeCachedStreamConn begin key={closeKey} fd={int(closeFd)}"
+    # Force a shutdown on the kernel socket BEFORE the TLS close so any
+    # blocked SSL_shutdown write (the cached conn has no SO_SNDTIMEO) is
+    # woken with EPIPE/ECONNRESET instead of hanging on a dead peer.
+    # Mirrors the shutdownCachedStreamFd interrupt-wake pattern.
+    when defined(posix):
+      if closeFd != osInvalidSocket:
+        try: discard posix.shutdown(posix.SocketHandle(closeFd), SHUT_RDWR.cint)
+        except CatchableError: discard
+    let closeT0 = epochTime()
     if isInterrupted() or isNetworkQuiet():
       cachedStreamConn.abruptClose()
     else:
-      try: cachedStreamConn.close() except CatchableError: discard
+      try: cachedStreamConn.close()
+      except CatchableError as e:
+        debugOut &"closeCachedStreamConn close raised in {(epochTime() - closeT0)*1000:.0f}ms: {e.msg}"
+    debugOut &"closeCachedStreamConn close done in {(epochTime() - closeT0)*1000:.0f}ms"
     cachedStreamConn = nil
     cachedStreamHostKey = ""
   cachedStreamFd = osInvalidSocket
@@ -598,16 +613,24 @@ proc streamHttp(url, key, bodyStr: string, baseLabel: string,
       result.errMsg = InterruptedByUserMsg
       return
     inc attempt
+    debugOut &"streamHttp connect attempt {attempt} host={host}"
     if cachedStreamConn != nil and cachedStreamHostKey == hostKey:
       conn = cachedStreamConn
+      debugOut &"streamHttp reusing cached conn fd={int(cachedStreamFd)}"
     else:
+      if cachedStreamConn != nil:
+        debugOut "streamHttp stale-closing cached conn"
+      else:
+        debugOut "streamHttp fresh-open"
       closeCachedStreamConn()
       try:
         if plainHttp:
           conn = connectPlain(host, port, timeoutMs = ConnectTimeoutMs)
         else:
+          let ca = bundledCaFile()
+          debugOut &"connectTls begin host={host} port={port.uint16} caFile={ca}"
           conn = connectTls(host, port, timeoutMs = ConnectTimeoutMs,
-                            caFile = bundledCaFile())
+                            caFile = ca)
       except CatchableError as e:
         # Drop the cached IP so the next attempt re-resolves: a stale record
         # pointing at a dead host must not pin every retry.
@@ -927,16 +950,24 @@ proc callHttp(url, key, bodyStr: string; baseLabel: string;
       result.errMsg = InterruptedByUserMsg
       return
     inc attempt
+    debugOut &"callHttp connect attempt {attempt} host={host}"
     if cachedStreamConn != nil and cachedStreamHostKey == hostKey:
       conn = cachedStreamConn
+      debugOut &"callHttp reusing cached conn fd={int(cachedStreamFd)}"
     else:
+      if cachedStreamConn != nil:
+        debugOut "callHttp stale-closing cached conn"
+      else:
+        debugOut "callHttp fresh-open"
       closeCachedStreamConn()
       try:
         if plainHttp:
           conn = connectPlain(host, port, timeoutMs = ConnectTimeoutMs)
         else:
+          let ca = bundledCaFile()
+          debugOut &"connectTls begin host={host} port={port.uint16} caFile={ca}"
           conn = connectTls(host, port, timeoutMs = ConnectTimeoutMs,
-                            caFile = bundledCaFile())
+                            caFile = ca)
       except CatchableError as e:
         # Drop the cached IP so the next attempt re-resolves: a stale record
         # pointing at a dead host must not pin every retry.
